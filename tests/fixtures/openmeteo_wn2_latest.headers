@@ -1,0 +1,11 @@
+HTTP/1.1 200 OK
+Date: Fri, 18 Dec 2026 14:12:33 GMT
+Content-Type: application/json; charset=utf-8
+Transfer-Encoding: chunked
+Connection: keep-alive
+X-RateLimit-Cost: 6.4
+X-RateLimit-Limit: 600.0
+X-RateLimit-Remaining: 490.1
+X-RateLimit-Reset: 1797603160
+X-RateLimit-Window: 60
+
