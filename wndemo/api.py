@@ -170,7 +170,15 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
 
     def resolve_run(name: str, source, run: str | None) -> datetime:
         if not run:
-            return _ensure_utc(source.latest_init())
+            try:
+                return _ensure_utc(source.latest_init())
+            except (BudgetExceeded, QueryTooLarge):
+                raise
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"could not determine latest run for {name}: {exc}",
+                ) from exc
         init = _parse_run(run)
         if cache.grid_path(cache_dir, name, init).is_file():
             return init
@@ -191,6 +199,30 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
             ),
         )
 
+    def ensure_latest_for_fetch(
+        name: str, source, init: datetime, what: str
+    ) -> None:
+        """Open-Meteo ignores init and always returns the current run."""
+        if not isinstance(source, OpenMeteoEnsemble):
+            return
+        try:
+            latest = _ensure_utc(source.latest_init())
+        except (BudgetExceeded, QueryTooLarge):
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"could not determine latest run for {name}: {exc}",
+            ) from exc
+        if _ensure_utc(init) != latest:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"{what} is not cached for run {_iso_z(init)}; "
+                    f"Open-Meteo only serves the latest run ({_iso_z(latest)})"
+                ),
+            )
+
     def load_grid(name: str, source, init: datetime, extra_field: str | None = None):
         path = cache.grid_path(cache_dir, name, init)
         with lock_for(path):
@@ -200,6 +232,7 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
                 if extra_field is None or _has_field(ds, extra_field):
                     return ds
             if ds is not None:
+                ensure_latest_for_fetch(name, source, init, f"field {extra_field}")
                 fetched = validate(
                     source.fetch_grid(
                         init, settings.bbox, settings.grid_step, [extra_field]
@@ -213,6 +246,7 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
                 if not _is_empty_dataset(merged):
                     cache.save_dataset(merged, path)
                 return merged
+            ensure_latest_for_fetch(name, source, init, "grid")
             fields = list(settings.grid_fields)
             if extra_field and extra_field not in fields:
                 fields.append(extra_field)
@@ -239,7 +273,9 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
                 ds = validate(cache.load_dataset(path))
                 if _has_field(ds, field):
                     return ds
+            what = f"field {field} for point ({lat}, {lon})"
             if ds is not None:
+                ensure_latest_for_fetch(name, source, init, what)
                 fetched = validate(source.fetch_point(init, lat, lon, [field]))
                 if _is_empty_dataset(fetched):
                     return ds
@@ -249,6 +285,7 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
                 if not _is_empty_dataset(merged):
                     cache.save_dataset(merged, path)
                 return merged
+            ensure_latest_for_fetch(name, source, init, what)
             fetched = validate(source.fetch_point(init, lat, lon, [field]))
             if not _is_empty_dataset(fetched):
                 cache.save_dataset(fetched, path)
@@ -558,6 +595,14 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
         init = resolve_run(name, source, run)
         load_grid(name, source, init)
         path = cache.grid_path(cache_dir, name, init)
+        if not path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"grid for run {_iso_z(init)} is not cached "
+                    "(the source returned no data)"
+                ),
+            )
         filename = f"{name}_{cache.init_token(init)}_grid.nc"
         return Response(
             content=path.read_bytes(),

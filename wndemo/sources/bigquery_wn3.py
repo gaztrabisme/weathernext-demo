@@ -182,12 +182,19 @@ class BigQueryWN3:
         except Exception as exc:
             raise UpstreamError(f"BigQuery request failed: {exc}") from exc
         if not rows:
-            raise RuntimeError("WeatherNext 3 table returned no init_time")
+            raise UpstreamError("no WeatherNext 3 runs in the last 3 days")
         value = _row_get(rows[0], "init_time")
+        if value is None:
+            raise UpstreamError("no WeatherNext 3 runs in the last 3 days")
         if isinstance(value, datetime):
             init = _ensure_utc(value)
         else:
-            init = _ensure_utc(datetime.fromisoformat(str(value)))
+            try:
+                init = _ensure_utc(datetime.fromisoformat(str(value)))
+            except ValueError as exc:
+                raise UpstreamError(
+                    f"invalid WeatherNext 3 init_time: {value!r}"
+                ) from exc
         with self._latest_lock:
             self._latest_cache = (time.monotonic(), init)
         return init
@@ -219,6 +226,8 @@ class BigQueryWN3:
                 bigquery.ScalarQueryParameter("init", "TIMESTAMP", init),
                 bigquery.ScalarQueryParameter("bbox", "STRING", wkt),
                 bigquery.ScalarQueryParameter("step", "FLOAT64", float(step_deg)),
+                bigquery.ScalarQueryParameter("lat_min", "FLOAT64", float(lat_min)),
+                bigquery.ScalarQueryParameter("lon_min", "FLOAT64", float(lon_min)),
             ]
             if cap is not None:
                 config.maximum_bytes_billed = int(cap)
@@ -230,6 +239,8 @@ class BigQueryWN3:
                     {"name": "init", "type": "TIMESTAMP", "value": init},
                     {"name": "bbox", "type": "STRING", "value": wkt},
                     {"name": "step", "type": "FLOAT64", "value": float(step_deg)},
+                    {"name": "lat_min", "type": "FLOAT64", "value": float(lat_min)},
+                    {"name": "lon_min", "type": "FLOAT64", "value": float(lon_min)},
                 ],
                 max_bytes=int(cap) if cap is not None else None,
             )
@@ -292,8 +303,8 @@ class BigQueryWN3:
             source_cte = "six_hour"
         pass_columns = ", ".join(["hours", *out_columns])
         grid_select = (
-            "SELECT ROUND(lat / @step) * @step AS grid_lat, "
-            "ROUND(lon / @step) * @step AS grid_lon, "
+            "SELECT (@lat_min + ROUND((lat - @lat_min) / @step) * @step) AS grid_lat, "
+            "(@lon_min + ROUND((lon - @lon_min) / @step) * @step) AS grid_lon, "
             + pass_columns
             + f" FROM {source_cte}"
         )

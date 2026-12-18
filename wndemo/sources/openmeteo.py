@@ -17,6 +17,7 @@ from ..contract import allowed_stats, validate
 
 ENDPOINT = "https://ensemble-api.open-meteo.com/v1/ensemble"
 META_URL_TEMPLATE = "https://ensemble-api.open-meteo.com/data/{model}/static/meta.json"
+META_MODEL_ALIASES = {"ecmwf_ifs025": "ecmwf_ifs025_ensemble"}
 ESTIMATE_UNITS_PER_LOC_VAR = 7.0
 MAX_BATCH_UNITS = 80.0
 PACE_WINDOW_SECONDS = 60.0
@@ -267,7 +268,8 @@ class OpenMeteoEnsemble:
         return params
 
     def _meta_init(self) -> datetime | None:
-        url = META_URL_TEMPLATE.format(model=self.model)
+        meta_model = META_MODEL_ALIASES.get(self.model, self.model)
+        url = META_URL_TEMPLATE.format(model=meta_model)
         try:
             response = self.client.get(url)
             response.raise_for_status()
@@ -389,6 +391,7 @@ class OpenMeteoEnsemble:
             total_estimate = n_points * len(api_vars) * ESTIMATE_UNITS_PER_LOC_VAR
             self.budget.reserve(total_estimate)
 
+        run_init = init.replace(tzinfo=UTC) if init.tzinfo is None else init.astimezone(UTC)
         result_init: datetime | None = None
         leads: list[int] = []
         lead_indices: list[int] = []
@@ -424,9 +427,13 @@ class OpenMeteoEnsemble:
                 times = [_parse_time(t) for t in raw_times]
 
                 if result_init is None:
-                    result_init = times[0]
-                    time_to_index = {t: i for i, t in enumerate(times)}
+                    result_init = run_init
+                    time_to_index = {
+                        t: i for i, t in enumerate(times) if t >= result_init
+                    }
                     for t in times:
+                        if t < result_init:
+                            continue
                         diff_hours = (t - result_init).total_seconds() / 3600.0
                         rounded = round(diff_hours)
                         if (
@@ -445,7 +452,8 @@ class OpenMeteoEnsemble:
                         window = [
                             j
                             for j, t in enumerate(times)
-                            if target - timedelta(hours=6) < t <= target
+                            if t >= result_init
+                            and target - timedelta(hours=6) < t <= target
                         ]
                         precip_windows[li] = window or [index]
                     first_api_var = API_VAR[fields[0]]
