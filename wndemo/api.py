@@ -547,6 +547,7 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
             base = load_unrefined_tracks(name, init, ds)
             if not refine:
                 return base
+            ensure_latest_for_fetch(name, source, init, "track refinement")
             collection = copy.deepcopy(base)
             calls = 0
             budget_exhausted = False

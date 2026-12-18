@@ -9,11 +9,13 @@ from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import numpy as np
 import xarray as xr
 
 from ..budget import DailyBudget
 from ..contract import allowed_stats, validate
+from .base import UpstreamError
 
 ENDPOINT = "https://ensemble-api.open-meteo.com/v1/ensemble"
 META_URL_TEMPLATE = "https://ensemble-api.open-meteo.com/data/{model}/static/meta.json"
@@ -273,6 +275,13 @@ class OpenMeteoEnsemble:
         try:
             response = self.client.get(url)
             response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise UpstreamError(
+                f"Open-Meteo meta.json fetch failed for {self.name}: {exc}"
+            ) from exc
+        except Exception:  # noqa: BLE001
+            return None
+        try:
             data = response.json()
             value = data.get("last_run_initialisation_time")
             if value is None:
@@ -395,7 +404,7 @@ class OpenMeteoEnsemble:
         result_init: datetime | None = None
         leads: list[int] = []
         lead_indices: list[int] = []
-        precip_windows: dict[int, list[int]] = {}
+        precip_windows: dict[int, list[int] | None] = {}
         n_members: int | None = None
         stats_arrays: dict[tuple[str, str], np.ndarray] = {}
         member_arrays: dict[str, np.ndarray] = {}
@@ -445,6 +454,13 @@ class OpenMeteoEnsemble:
                             lead_indices.append(time_to_index.get(
                                 result_init + timedelta(hours=rounded), -1
                             ))
+                    deltas = [
+                        (times[i + 1] - times[i]).total_seconds() / 3600.0
+                        for i in range(len(times) - 1)
+                    ]
+                    positive = [delta for delta in deltas if delta > 0]
+                    native_step = min(positive) if positive else 1.0
+                    steps_per_window = max(1, round(6.0 / native_step))
                     for li, index in enumerate(lead_indices):
                         if index < 0:
                             continue
@@ -455,7 +471,9 @@ class OpenMeteoEnsemble:
                             if t >= result_init
                             and target - timedelta(hours=6) < t <= target
                         ]
-                        precip_windows[li] = window or [index]
+                        precip_windows[li] = (
+                            window if len(window) >= steps_per_window else None
+                        )
                     first_api_var = API_VAR[fields[0]]
                     if fields[0] == "wind_direction_10m":
                         first_api_var = "wind_direction_10m"
@@ -506,7 +524,9 @@ class OpenMeteoEnsemble:
                             if index < 0:
                                 continue
                             if field == "precipitation_6h":
-                                window_indices = precip_windows.get(li, [index])
+                                window_indices = precip_windows.get(li)
+                                if window_indices is None:
+                                    continue
                                 vals = values[:, window_indices].sum(axis=1)
                             else:
                                 vals = values[:, index]
