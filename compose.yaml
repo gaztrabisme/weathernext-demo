@@ -1,0 +1,15 @@
+services:
+  wndemo:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./cache:/app/cache
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WN_HOST: 0.0.0.0
+      WN_PORT: "8080"
+      WN_CACHE_DIR: /app/cache
+    restart: unless-stopped

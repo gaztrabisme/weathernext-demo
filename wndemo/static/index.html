@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WeatherNext internal demo</title>
+  <link rel="stylesheet" href="/static/vendor/leaflet.css">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="banner" role="alert">Not an official forecast. Official warnings: NCHMF (nchmf.gov.vn). / Không phải dự báo chính thức.</div>
+  <div class="layout">
+    <aside class="sidebar">
+      <h1>WeatherNext demo</h1>
+      <label class="control">
+        <span>Model</span>
+        <select id="model"></select>
+      </label>
+      <label class="control">
+        <span>Run (UTC)</span>
+        <select id="run"></select>
+      </label>
+
+      <fieldset class="control">
+        <legend>Field</legend>
+        <label><input type="radio" name="field" value="pressure_msl" checked> Pressure (hPa)</label>
+        <label><input type="radio" name="field" value="wind_speed_10m"> Wind speed (m/s)</label>
+        <label><input type="radio" name="field" value="wind_direction_10m"> Wind direction</label>
+        <label><input type="radio" name="field" value="precipitation_6h"> Precipitation 6 h (mm)</label>
+        <label><input type="radio" name="field" value="temperature_2m"> Temperature (°C)</label>
+      </fieldset>
+
+      <fieldset class="control">
+        <legend>Stat</legend>
+        <label><input type="radio" name="stat" value="mean" checked> Mean</label>
+        <label><input type="radio" name="stat" value="spread"> Spread = p90 − p10</label>
+        <label><input type="radio" name="stat" value="p10"> p10</label>
+        <label><input type="radio" name="stat" value="p90"> p90</label>
+      </fieldset>
+
+      <label class="control checkbox">
+        <input type="checkbox" id="compare"> Compare ECMWF ensemble
+      </label>
+
+      <div class="legend">
+        <div class="legend-title">Legend</div>
+        <div class="legend-bar" id="legendBar"></div>
+        <div class="legend-labels"><span id="legendMin">–</span><span id="legendMax">–</span></div>
+      </div>
+
+      <div class="chart-panel">
+        <div class="chart-title" id="pointInfo">Click the map for a point forecast</div>
+        <canvas id="chart" width="300" height="170"></canvas>
+      </div>
+    </aside>
+
+    <main class="map-wrap">
+      <div id="map"></div>
+      <div class="lead-bar">
+        <button id="playBtn" type="button">▶ Play</button>
+        <input id="lead" type="range" min="0" max="360" step="6" value="0">
+        <span id="leadLabel">+0 h</span>
+      </div>
+    </main>
+  </div>
+  <footer class="footer">
+    <span>Forecast data: Google DeepMind WeatherNext (CC BY 4.0) via Open-Meteo (CC BY 4.0); ECMWF IFS ensemble via Open-Meteo</span>
+    <span id="fetchTime"></span>
+  </footer>
+  <script src="/static/vendor/leaflet.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
