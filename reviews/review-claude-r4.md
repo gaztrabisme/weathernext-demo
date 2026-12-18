@@ -26,4 +26,8 @@ Scope: diff 9462ef4..eea66d2 (wndemo/api.py, wndemo/sources/openmeteo.py), tests
 - Refine guard on the latest run: latest_init is cached for the TTL and equals the run, so the guard passes; it cannot refuse the latest run unless meta changes between resolve_run and the guard (then a 404 is the right answer).
 - /health: latest_init_cached can now raise from _meta_init, but the caller catches it.
 
-VERDICT: REVISE
+## Round-4 addendum
+
+Finding 1 is withdrawn as a should-fix. The coordinator supplied live evidence (not re-checked by me, no network): a native-resolution ECMWF call returned 120 timestamps with a uniform 3 h step, including after 144 h, and the running server on eea66d2 returns non-null precipitation_6h for all 34 leads after 144 h (only lead 0 null; WN2 has no nulls). My premise (6-hourly tail) was an expectation from memory and is false for this endpoint, so the global-minimum step is correct for both sources. I downgrade it to a nit: the inference would mis-mark windows if a provider ever mixed step lengths, so a local completeness check remains a cheap hardening. Findings 2-4 stay nits. No open blocker or should-fix.
+
+VERDICT: APPROVE
