@@ -9,7 +9,12 @@ import xarray as xr
 
 from ..budget import BudgetExceeded, QueryTooLarge
 
-__all__ = ["BudgetExceeded", "ForecastSource", "QueryTooLarge"]
+
+class UpstreamError(Exception):
+    """Raised when an upstream forecast provider fails."""
+
+
+__all__ = ["BudgetExceeded", "ForecastSource", "QueryTooLarge", "UpstreamError"]
 
 
 @runtime_checkable

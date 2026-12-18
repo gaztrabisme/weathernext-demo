@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -21,6 +24,7 @@ class DailyBudget:
     def __init__(self, limit: float, path: str | Path):
         self.limit = limit
         self.path = Path(path)
+        self._lock = threading.RLock()
         self._date = self._today()
         self._used = 0.0
         self._load()
@@ -59,36 +63,54 @@ class DailyBudget:
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"date_utc": self._date, "used": self._used}
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(payload))
-        tmp.replace(self.path)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self.path.name}.",
+            suffix=".tmp",
+            dir=str(self.path.parent),
+        )
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(json.dumps(payload))
+            os.replace(tmp_name, self.path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     @property
     def date(self) -> str:
-        self._refresh()
-        return self._date
+        with self._lock:
+            self._refresh()
+            return self._date
 
     @property
     def used(self) -> float:
-        self._refresh()
-        return self._used
+        with self._lock:
+            self._refresh()
+            return self._used
 
     def reserve(self, units: float) -> None:
         """Check that `units` fit in today's budget without spending them."""
-        self._refresh()
-        if self._used + units > self.limit:
-            remaining = max(self.limit - self._used, 0)
-            raise BudgetExceeded(
-                f"daily Open-Meteo free budget reached "
-                f"(used {self._used:g} of {self.limit:g}, requested {units:g}, "
-                f"remaining {remaining:g})"
-            )
+        with self._lock:
+            self._refresh()
+            if self._used + units > self.limit:
+                remaining = max(self.limit - self._used, 0)
+                raise BudgetExceeded(
+                    f"daily Open-Meteo free budget reached "
+                    f"(used {self._used:g} of {self.limit:g}, requested {units:g}, "
+                    f"remaining {remaining:g})"
+                )
 
     def record(self, units: float) -> None:
         """Record the actual cost of a request."""
-        self._refresh()
-        self._used += float(units)
-        self._save()
+        with self._lock:
+            self._refresh()
+            self._used += float(units)
+            self._save()
 
     def snapshot(self) -> dict:
-        return {"date": self.date, "used": self.used, "limit": self.limit}
+        with self._lock:
+            self._refresh()
+            return {"date": self._date, "used": self._used, "limit": self.limit}

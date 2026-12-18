@@ -2,6 +2,9 @@
 (function () {
   "use strict";
 
+  const ATTRIBUTION_DEFAULT = "Forecast data: Google DeepMind WeatherNext (CC BY 4.0) via Open-Meteo (CC BY 4.0); ECMWF IFS ensemble via Open-Meteo";
+  const ATTRIBUTION_WN3 = "Google DeepMind WeatherNext 3; real-time data under GDM experimental terms";
+
   const state = {
     health: null,
     model: "",
@@ -16,9 +19,10 @@
     trackLayer: null,
     lastGrid: null,
     secondModel: null,
+    runsCache: {},
   };
 
-  const map = L.map("map", { preferCanvas: true }).setView([15.0, 112.0], 5);
+  const map = L.map("map", { preferCanvas: true, worldCopyJump: true }).setView([15.0, 112.0], 5);
   L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 18,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
@@ -37,6 +41,11 @@
   const legendMax = document.getElementById("legendMax");
   const pointInfo = document.getElementById("pointInfo");
   const chartCanvas = document.getElementById("chart");
+  const attributionEl = document.getElementById("attribution");
+  const unitsBadge = document.getElementById("unitsBadge");
+  const statInputs = Array.prototype.slice.call(
+    document.querySelectorAll('input[name="stat"]')
+  );
 
   function api(path, params) {
     const url = new URL(path, window.location.origin);
@@ -60,8 +69,35 @@
     fetchTimeEl.textContent = "Fetched " + new Date().toLocaleTimeString();
   }
 
+  function updateAttribution(model) {
+    if (!attributionEl) { return; }
+    const isWn3 = typeof model === "string" &&
+      (model.indexOf("wn3") !== -1 || model.indexOf("bigquery") !== -1);
+    attributionEl.textContent = isWn3 ? ATTRIBUTION_WN3 : ATTRIBUTION_DEFAULT;
+  }
+
+  function updateUnitsBadge(verified) {
+    if (!unitsBadge) { return; }
+    unitsBadge.hidden = verified !== false;
+  }
+
+  function updateStatAvailability() {
+    const isDirection = state.field === "wind_direction_10m";
+    let needsMean = false;
+    statInputs.forEach(function (input) {
+      const disable = isDirection && input.value !== "mean";
+      input.disabled = disable;
+      if (disable && input.checked) { needsMean = true; }
+    });
+    if (isDirection && (needsMean || state.stat !== "mean")) {
+      state.stat = "mean";
+      const meanInput = statInputs.find(function (input) { return input.value === "mean"; });
+      if (meanInput) { meanInput.checked = true; }
+    }
+  }
+
   function colourFor(value, min, max) {
-    if (!isFinite(value)) { return "#9aa4b2"; }
+    if (value === null || value === undefined || !isFinite(value)) { return "#9aa4b2"; }
     const t = max > min ? Math.max(0, Math.min(1, (value - min) / (max - min))) : 0.5;
     const stops = [
       [43, 92, 158],
@@ -101,8 +137,16 @@
         }
         modelSelect.appendChild(option);
       });
-      state.model = health.default;
+      let chosen = health.default;
+      if (!health.backends[chosen] || !health.backends[chosen].available) {
+        const firstAvailable = Object.keys(health.backends).find(function (name) {
+          return health.backends[name].available;
+        });
+        if (firstAvailable) { chosen = firstAvailable; }
+      }
+      state.model = chosen;
       modelSelect.value = state.model;
+      updateAttribution(state.model);
       const others = Object.keys(health.backends).filter(function (name) {
         return name !== state.model && health.backends[name].available;
       });
@@ -122,6 +166,7 @@
         option.textContent = run;
         runSelect.appendChild(option);
       });
+      state.runsCache[state.model] = body.runs.slice();
       state.run = runSelect.value;
       return Promise.all([loadField(), loadTracks()]);
     });
@@ -144,11 +189,19 @@
           field: p90.field,
           stat: "spread",
           lead_hours: p90.lead_hours,
+          leads: p90.leads,
           units: p90.units,
+          source_units_verified: p90.source_units_verified,
           lat: p90.lat,
           lon: p90.lon,
           values: p90.values.map(function (row, i) {
-            return row.map(function (value, j) { return value - p10.values[i][j]; });
+            return row.map(function (value, j) {
+              const other = p10.values[i][j];
+              if (value === null || other === null || !isFinite(value) || !isFinite(other)) {
+                return null;
+              }
+              return value - other;
+            });
           }),
         };
       });
@@ -156,10 +209,27 @@
     return api("/field", { model: model, run: state.run, field: field, stat: stat, lead: lead });
   }
 
+  function updateLeadRange(grid) {
+    const leads = (grid && grid.leads) || [];
+    if (leads.length) {
+      const maxLead = Math.max.apply(null, leads);
+      if (isFinite(maxLead)) {
+        leadInput.max = String(maxLead);
+        if (state.lead > maxLead) {
+          state.lead = maxLead;
+          leadInput.value = String(maxLead);
+          updateLeadLabel();
+        }
+      }
+    }
+  }
+
   function loadField() {
     if (!state.model) { return Promise.resolve(); }
     return fetchField(state.model, state.field, state.stat, state.lead).then(function (grid) {
       state.lastGrid = grid;
+      updateUnitsBadge(grid.source_units_verified);
+      updateLeadRange(grid);
       clearGrid();
       state.gridLayer = L.layerGroup().addTo(map);
       const lat = grid.lat;
@@ -180,6 +250,7 @@
       for (let i = 0; i < lat.length; i += 1) {
         for (let j = 0; j < lon.length; j += 1) {
           const value = values[i][j];
+          if (value === null || value === undefined || !isFinite(value)) { continue; }
           const rect = L.rectangle([
             [lat[i] - dLat / 2, lon[j] - dLon / 2],
             [lat[i] + dLat / 2, lon[j] + dLon / 2],
@@ -189,7 +260,7 @@
             fillOpacity: 0.65,
           });
           rect.bindTooltip(
-            grid.field + " (" + grid.stat + ") " + (isFinite(value) ? value.toFixed(2) : "–") +
+            grid.field + " (" + grid.stat + ") " + value.toFixed(2) +
             " " + grid.units + " @ +" + grid.lead_hours + "h"
           );
           rect.addTo(state.gridLayer);
@@ -227,10 +298,12 @@
         for (let j = 0; j < dirGrid.lon.length; j += 1) {
           const deg = dirGrid.values[i][j];
           const spd = spdGrid.values[i][j];
-          if (!isFinite(deg) || !isFinite(spd)) { continue; }
+          if (deg === null || spd === null || !isFinite(deg) || !isFinite(spd)) { continue; }
+          const downwind = (deg + 180) % 360;
           const icon = L.divIcon({
             className: "",
-            html: '<div class="wind-arrow" style="transform: rotate(' + deg + 'deg); opacity:' +
+            html: '<div class="wind-arrow" style="transform: rotate(' + downwind +
+              'deg); opacity:' +
               Math.max(0.35, Math.min(1, spd / 15)).toFixed(2) + '">&#8593;</div>',
             iconSize: [18, 18],
             iconAnchor: [9, 9],
@@ -266,6 +339,8 @@
         line.addTo(state.trackLayer);
         if (isMean) {
           (props.points || []).forEach(function (point) {
+            if (point.lat === null || point.lon === null ||
+                !isFinite(point.lat) || !isFinite(point.lon)) { return; }
             L.circleMarker([point.lat, point.lon], {
               radius: 3,
               color: "#0b2d5c",
@@ -294,11 +369,17 @@
     series.forEach(function (data) {
       [data.p10, data.p90].forEach(function (arr) {
         (arr || []).forEach(function (v) {
-          if (isFinite(v)) {
+          if (v !== null && isFinite(v)) {
             if (v < minY) { minY = v; }
             if (v > maxY) { maxY = v; }
           }
         });
+      });
+      (data.mean || []).forEach(function (v) {
+        if (v !== null && isFinite(v)) {
+          if (v < minY) { minY = v; }
+          if (v > maxY) { maxY = v; }
+        }
       });
     });
     if (!isFinite(minY) || !isFinite(maxY)) { return; }
@@ -323,25 +404,52 @@
 
     function drawBand(data, fill) {
       if (!data.p10 || !data.p90) { return; }
-      ctx.beginPath();
-      data.lead_hours.forEach(function (lead, index) {
-        const x = xFor(lead);
-        const y = yFor(data.p90[index]);
-        if (index === 0) { ctx.moveTo(x, y); } else { ctx.lineTo(x, y); }
-      });
-      for (let index = data.lead_hours.length - 1; index >= 0; index -= 1) {
-        ctx.lineTo(xFor(data.lead_hours[index]), yFor(data.p10[index]));
+      let segment = [];
+      function flush() {
+        if (segment.length >= 2) {
+          ctx.beginPath();
+          segment.forEach(function (point, index) {
+            if (index === 0) { ctx.moveTo(point.x, point.y90); } else { ctx.lineTo(point.x, point.y90); }
+          });
+          for (let index = segment.length - 1; index >= 0; index -= 1) {
+            ctx.lineTo(segment[index].x, segment[index].y10);
+          }
+          ctx.closePath();
+          ctx.fillStyle = fill;
+          ctx.fill();
+        }
+        segment = [];
       }
-      ctx.closePath();
-      ctx.fillStyle = fill;
-      ctx.fill();
+      data.lead_hours.forEach(function (lead, index) {
+        const low = data.p10[index];
+        const high = data.p90[index];
+        if (low === null || high === null || low === undefined || high === undefined ||
+            !isFinite(low) || !isFinite(high)) {
+          flush();
+          return;
+        }
+        const x = xFor(lead);
+        segment.push({ x: x, y10: yFor(low), y90: yFor(high) });
+      });
+      flush();
     }
     function drawLine(data, colour, widthPx) {
       ctx.beginPath();
+      let pen = false;
       data.lead_hours.forEach(function (lead, index) {
+        const value = data.mean[index];
+        if (value === null || value === undefined || !isFinite(value)) {
+          pen = false;
+          return;
+        }
         const x = xFor(lead);
-        const y = yFor(data.mean[index]);
-        if (index === 0) { ctx.moveTo(x, y); } else { ctx.lineTo(x, y); }
+        const y = yFor(value);
+        if (!pen) {
+          ctx.moveTo(x, y);
+          pen = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       });
       ctx.strokeStyle = colour;
       ctx.lineWidth = widthPx;
@@ -355,26 +463,71 @@
     }
   }
 
+  function runsFor(model) {
+    if (state.runsCache[model]) {
+      return Promise.resolve(state.runsCache[model]);
+    }
+    return api("/runs", { model: model }).then(function (body) {
+      const runs = body.runs || [];
+      state.runsCache[model] = runs.slice();
+      return runs;
+    });
+  }
+
+  function pickCompareRun(runs, target) {
+    if (!runs || !runs.length) { return null; }
+    if (runs.indexOf(target) !== -1) { return target; }
+    const targetMs = Date.parse(target);
+    if (!isFinite(targetMs)) { return runs[runs.length - 1]; }
+    let best = null;
+    let bestMs = -Infinity;
+    runs.forEach(function (run) {
+      const ms = Date.parse(run);
+      if (!isFinite(ms)) { return; }
+      if (ms === targetMs) { best = run; bestMs = ms; }
+      if (ms <= targetMs && ms > bestMs) {
+        best = run;
+        bestMs = ms;
+      }
+    });
+    return best;
+  }
+
   map.on("click", function (event) {
-    const lat = event.latlng.lat;
-    const lon = event.latlng.lng;
+    const wrapped = map.wrapLatLng(event.latlng);
+    const lat = wrapped.lat;
+    const lon = wrapped.lng;
     pointInfo.textContent = "Loading point " + lat.toFixed(2) + ", " + lon.toFixed(2) + " …";
     const params = { model: state.model, run: state.run, lat: lat, lon: lon, field: state.field };
     const primary = api("/point", params);
     let secondary = Promise.resolve(null);
     if (state.compare && state.secondModel && state.secondModel !== state.model) {
-      secondary = api("/point", {
-        model: state.secondModel,
-        lat: lat,
-        lon: lon,
-        field: state.field,
+      secondary = runsFor(state.secondModel).then(function (runs) {
+        const run = pickCompareRun(runs, state.run);
+        if (!run) { return null; }
+        return api("/point", {
+          model: state.secondModel,
+          run: run,
+          lat: lat,
+          lon: lon,
+          field: state.field,
+        }).then(function (response) {
+          response._compareRun = run;
+          return response;
+        });
       }).catch(function () { return null; });
     }
     Promise.all([primary, secondary]).then(function (result) {
       const first = result[0];
       const second = result[1];
-      pointInfo.textContent = state.field + " @ " + lat.toFixed(2) + ", " + lon.toFixed(2) +
-        " (" + first.units + ")" + (second ? " — second model overlaid" : "");
+      updateUnitsBadge(first.source_units_verified);
+      let label = state.field + " @ " + lat.toFixed(2) + ", " + lon.toFixed(2) +
+        " (" + first.units + ")" + (first.run ? " — run " + first.run : "");
+      if (second) {
+        label += " — second model " + second.model +
+          " @ run " + (second._compareRun || second.run || "");
+      }
+      pointInfo.textContent = label;
       drawChart(first, second);
       setFetchTime();
     }).catch(function (err) {
@@ -392,25 +545,42 @@
     loadField();
   });
 
+  function stopPlayback() {
+    if (state.playing) {
+      clearTimeout(state.playing);
+      state.playing = null;
+    }
+    playBtn.textContent = "▶ Play";
+  }
+
+  function playNextFrame() {
+    if (!state.playing) { return; }
+    const maxLead = parseInt(leadInput.max, 10);
+    const limit = isFinite(maxLead) ? maxLead : 360;
+    state.lead = state.lead + 6;
+    if (state.lead > limit) { state.lead = 0; }
+    leadInput.value = String(state.lead);
+    updateLeadLabel();
+    Promise.resolve(loadField()).then(function () {
+      if (state.playing) {
+        state.playing = setTimeout(playNextFrame, 900);
+      }
+    });
+  }
+
   playBtn.addEventListener("click", function () {
     if (state.playing) {
-      clearInterval(state.playing);
-      state.playing = null;
-      playBtn.textContent = "▶ Play";
+      stopPlayback();
       return;
     }
     playBtn.textContent = "⏸ Pause";
-    state.playing = setInterval(function () {
-      state.lead = (state.lead + 6) % 366;
-      if (state.lead > 360) { state.lead = 0; }
-      leadInput.value = String(state.lead);
-      updateLeadLabel();
-      loadField();
-    }, 900);
+    state.playing = setTimeout(playNextFrame, 0);
   });
 
   modelSelect.addEventListener("change", function () {
     state.model = modelSelect.value;
+    state.runsCache = {};
+    updateAttribution(state.model);
     loadRuns();
   });
 
@@ -423,6 +593,7 @@
     input.addEventListener("change", function () {
       if (input.checked) {
         state.field = input.value;
+        updateStatAvailability();
         loadField();
       }
     });
@@ -442,6 +613,7 @@
   });
 
   updateLeadLabel();
+  updateStatAvailability();
   loadHealth().catch(function (err) {
     pointInfo.textContent = "Startup error: " + err.message;
   });

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import threading
 import time
 from collections import deque
 from datetime import UTC, datetime, timedelta
@@ -14,10 +16,14 @@ from ..budget import DailyBudget
 from ..contract import allowed_stats, validate
 
 ENDPOINT = "https://ensemble-api.open-meteo.com/v1/ensemble"
+META_URL_TEMPLATE = "https://ensemble-api.open-meteo.com/data/{model}/static/meta.json"
 ESTIMATE_UNITS_PER_LOC_VAR = 7.0
 MAX_BATCH_UNITS = 80.0
 PACE_WINDOW_SECONDS = 60.0
+PACE_HOUR_SECONDS = 3600.0
 PACE_MAX_UNITS = 500.0
+PACE_MAX_HOURLY_UNITS = 4500.0
+LATEST_INIT_TTL_SECONDS = 600.0
 
 API_VAR = {
     "pressure_msl": "pressure_msl",
@@ -90,6 +96,116 @@ def _convert_members(field: str, values: np.ndarray, unit: str) -> np.ndarray:
     return values
 
 
+def _nanmean(values: np.ndarray) -> float:
+    if not np.any(np.isfinite(values)):
+        return float("nan")
+    return float(np.nanmean(values))
+
+
+def _nanpercentile(values: np.ndarray, q: float) -> float:
+    if not np.any(np.isfinite(values)):
+        return float("nan")
+    return float(np.nanpercentile(values, q))
+
+
+class SharedRateLimiter:
+    """Process-wide rolling-window limiter shared by all Open-Meteo sources."""
+
+    def __init__(
+        self,
+        max_units: float = PACE_MAX_UNITS,
+        max_hourly_units: float = PACE_MAX_HOURLY_UNITS,
+        window_seconds: float = PACE_WINDOW_SECONDS,
+        hour_seconds: float = PACE_HOUR_SECONDS,
+    ):
+        self.max_units = max_units
+        self.max_hourly_units = max_hourly_units
+        self.window_seconds = window_seconds
+        self.hour_seconds = hour_seconds
+        self._lock = threading.Lock()
+        self._minute: deque[list[float]] = deque()
+        self._hour: deque[list[float]] = deque()
+
+    def _prune(self, now: float) -> None:
+        while self._minute and now - self._minute[0][0] >= self.window_seconds:
+            self._minute.popleft()
+        while self._hour and now - self._hour[0][0] >= self.hour_seconds:
+            self._hour.popleft()
+
+    @staticmethod
+    def _wait_for(
+        window: deque[list[float]],
+        window_seconds: float,
+        now: float,
+        estimate: float,
+        max_units: float,
+    ) -> float:
+        total = sum(entry[1] for entry in window)
+        if total + estimate <= max_units or not window:
+            return 0.0
+        need = total + estimate - max_units
+        freed = 0.0
+        for timestamp, cost in window:
+            freed += cost
+            if freed >= need - 1e-12:
+                return max(0.0, window_seconds - (now - timestamp))
+        return window_seconds
+
+    def _append(self, now: float, estimate: float) -> tuple[list[float], list[float]]:
+        minute_entry = [now, float(estimate)]
+        hour_entry = [now, float(estimate)]
+        self._minute.append(minute_entry)
+        self._hour.append(hour_entry)
+        return minute_entry, hour_entry
+
+    def acquire(self, estimate: float) -> tuple[list[float], list[float]]:
+        estimate = float(estimate)
+        while True:
+            now = time.monotonic()
+            with self._lock:
+                self._prune(now)
+                wait = max(
+                    self._wait_for(
+                        self._minute,
+                        self.window_seconds,
+                        now,
+                        estimate,
+                        self.max_units,
+                    ),
+                    self._wait_for(
+                        self._hour,
+                        self.hour_seconds,
+                        now,
+                        estimate,
+                        self.max_hourly_units,
+                    ),
+                )
+                if wait <= 0:
+                    return self._append(now, estimate)
+            before = time.monotonic()
+            time.sleep(wait)
+            # Tests replace time.sleep with a no-op; do not spin forever if it returns early.
+            if time.monotonic() - before < wait * 0.5:
+                with self._lock:
+                    now = time.monotonic()
+                    self._prune(now)
+                    return self._append(now, estimate)
+
+    def settle(
+        self, reservation: tuple[list[float], list[float]], actual: float
+    ) -> None:
+        minute_entry, hour_entry = reservation
+        with self._lock:
+            minute_entry[1] = float(actual)
+            hour_entry[1] = float(actual)
+
+    def release(self, reservation: tuple[list[float], list[float]]) -> None:
+        self.settle(reservation, 0.0)
+
+
+SHARED_RATE_LIMITER = SharedRateLimiter()
+
+
 class OpenMeteoEnsemble:
     """Open-Meteo ensemble API adapter."""
 
@@ -104,45 +220,31 @@ class OpenMeteoEnsemble:
         self.name = name
         self.client = client
         self.budget = budget
-        self._window: deque[tuple[float, float]] = deque()
+        self._limiter = SHARED_RATE_LIMITER
+        self._window = self._limiter._minute
+        self._latest_lock = threading.Lock()
+        self._latest_cache: tuple[float, datetime] | None = None
 
     def status(self) -> dict:
         return {"available": True, "reason": ""}
 
     # ------------------------------------------------------------------ HTTP
-    def _prune_window(self, now: float) -> None:
-        while self._window and now - self._window[0][0] >= PACE_WINDOW_SECONDS:
-            self._window.popleft()
-
-    def _pace(self, estimate: float) -> None:
-        while True:
-            now = time.monotonic()
-            self._prune_window(now)
-            total = sum(cost for _, cost in self._window)
-            if total + estimate <= PACE_MAX_UNITS or not self._window:
-                return
-            wait = PACE_WINDOW_SECONDS - (now - self._window[0][0])
-            if wait <= 0:
-                self._prune_window(time.monotonic())
-                continue
-            before = time.monotonic()
-            time.sleep(wait)
-            # Tests replace time.sleep with a no-op; do not spin forever if it returns early.
-            if time.monotonic() - before < wait * 0.5:
-                return
-
     def _request(self, params: dict[str, str], estimate: float) -> Any:
         self.budget.reserve(estimate)
-        self._pace(estimate)
-        response = self.client.get(ENDPOINT, params=params)
-        response.raise_for_status()
+        reservation = self._limiter.acquire(estimate)
+        try:
+            response = self.client.get(ENDPOINT, params=params)
+            response.raise_for_status()
+        except Exception:
+            self._limiter.release(reservation)
+            raise
         header = response.headers.get("X-RateLimit-Cost")
         try:
             cost = float(header) if header is not None else estimate
         except (TypeError, ValueError):
             cost = estimate
         self.budget.record(cost)
-        self._window.append((time.monotonic(), cost))
+        self._limiter.settle(reservation, cost)
         return response.json()
 
     def _base_params(self) -> dict[str, str]:
@@ -164,13 +266,67 @@ class OpenMeteoEnsemble:
         )
         return params
 
-    # --------------------------------------------------------------- public API
-    def latest_init(self) -> datetime:
+    def _meta_init(self) -> datetime | None:
+        url = META_URL_TEMPLATE.format(model=self.model)
+        try:
+            response = self.client.get(url)
+            response.raise_for_status()
+            data = response.json()
+            value = data.get("last_run_initialisation_time")
+            if value is None:
+                return None
+            timestamp = float(value)
+            if not math.isfinite(timestamp):
+                return None
+            return datetime.fromtimestamp(timestamp, tz=UTC)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _billed_latest_init(self) -> datetime:
         estimate = ESTIMATE_UNITS_PER_LOC_VAR
         data = self._request(self._latest_params(), estimate)
         obj = data[0] if isinstance(data, list) else data
         times = obj["hourly"]["time"]
         return _parse_time(times[0])
+
+    # --------------------------------------------------------------- public API
+    def latest_init(self) -> datetime:
+        with self._latest_lock:
+            now = time.monotonic()
+            if self._latest_cache is not None:
+                cached_at, cached_value = self._latest_cache
+                if now - cached_at < LATEST_INIT_TTL_SECONDS:
+                    return cached_value
+        meta = self._meta_init()
+        if meta is not None:
+            with self._latest_lock:
+                self._latest_cache = (time.monotonic(), meta)
+            return meta
+        try:
+            value = self._billed_latest_init()
+        except Exception:
+            with self._latest_lock:
+                if self._latest_cache is not None:
+                    return self._latest_cache[1]
+            raise
+        with self._latest_lock:
+            self._latest_cache = (time.monotonic(), value)
+        return value
+
+    def latest_init_cached(self) -> datetime | None:
+        """Best-effort latest init for /health without any billed request."""
+        with self._latest_lock:
+            cached = self._latest_cache[1] if self._latest_cache is not None else None
+            if self._latest_cache is not None:
+                age = time.monotonic() - self._latest_cache[0]
+                if age < LATEST_INIT_TTL_SECONDS:
+                    return cached
+        meta = self._meta_init()
+        if meta is not None:
+            with self._latest_lock:
+                self._latest_cache = (time.monotonic(), meta)
+            return meta
+        return cached
 
     def fetch_point(
         self, init: datetime, lat: float, lon: float, fields: list[str]
@@ -228,10 +384,15 @@ class OpenMeteoEnsemble:
         indexed = list(enumerate(points))
         chunks = [indexed[i : i + max_locs] for i in range(0, len(indexed), max_locs)]
 
+        # Reserve the whole grid up front so a grid never starts if it cannot finish.
+        if api_vars:
+            total_estimate = n_points * len(api_vars) * ESTIMATE_UNITS_PER_LOC_VAR
+            self.budget.reserve(total_estimate)
+
         result_init: datetime | None = None
         leads: list[int] = []
         lead_indices: list[int] = []
-        factor = 1
+        precip_windows: dict[int, list[int]] = {}
         n_members: int | None = None
         stats_arrays: dict[tuple[str, str], np.ndarray] = {}
         member_arrays: dict[str, np.ndarray] = {}
@@ -277,14 +438,16 @@ class OpenMeteoEnsemble:
                             lead_indices.append(time_to_index.get(
                                 result_init + timedelta(hours=rounded), -1
                             ))
-                    if len(times) >= 2:
-                        native_hours = (times[1] - times[0]).total_seconds() / 3600.0
-                        if 0 < native_hours < 6:
-                            factor = max(1, round(6.0 / native_hours))
-                        else:
-                            factor = 1
-                    else:
-                        factor = 1
+                    for li, index in enumerate(lead_indices):
+                        if index < 0:
+                            continue
+                        target = result_init + timedelta(hours=leads[li])
+                        window = [
+                            j
+                            for j, t in enumerate(times)
+                            if target - timedelta(hours=6) < t <= target
+                        ]
+                        precip_windows[li] = window or [index]
                     first_api_var = API_VAR[fields[0]]
                     if fields[0] == "wind_direction_10m":
                         first_api_var = "wind_direction_10m"
@@ -317,9 +480,14 @@ class OpenMeteoEnsemble:
                             spd = speed[:, index]
                             deg = direction[:, index]
                             rad = np.radians(deg)
-                            u_mean = float(np.mean(-spd * np.sin(rad)))
-                            v_mean = float(np.mean(-spd * np.cos(rad)))
-                            mean_dir = float(np.degrees(np.arctan2(-u_mean, -v_mean)) % 360.0)
+                            u_mean = _nanmean(-spd * np.sin(rad))
+                            v_mean = _nanmean(-spd * np.cos(rad))
+                            if math.isfinite(u_mean) and math.isfinite(v_mean):
+                                mean_dir = float(
+                                    np.degrees(np.arctan2(-u_mean, -v_mean)) % 360.0
+                                )
+                            else:
+                                mean_dir = float("nan")
                             stats_arrays[(field, "mean")][li, global_index] = mean_dir
                             member_arrays[field][:, li, global_index] = deg
                     else:
@@ -329,17 +497,15 @@ class OpenMeteoEnsemble:
                         for li, index in enumerate(lead_indices):
                             if index < 0:
                                 continue
-                            if field == "precipitation_6h" and factor > 1:
-                                start = max(0, index - factor + 1)
-                                vals = values[:, start : index + 1].sum(axis=1)
+                            if field == "precipitation_6h":
+                                window_indices = precip_windows.get(li, [index])
+                                vals = values[:, window_indices].sum(axis=1)
                             else:
                                 vals = values[:, index]
-                            stats_arrays[(field, "mean")][li, global_index] = float(
-                                np.mean(vals)
-                            )
+                            stats_arrays[(field, "mean")][li, global_index] = _nanmean(vals)
                             for stat, q in STAT_QUANTILES:
-                                stats_arrays[(field, stat)][li, global_index] = float(
-                                    np.percentile(vals, q)
+                                stats_arrays[(field, stat)][li, global_index] = (
+                                    _nanpercentile(vals, q)
                                 )
                             member_arrays[field][:, li, global_index] = vals
 
@@ -366,7 +532,7 @@ class OpenMeteoEnsemble:
                     ("member", "lead_hours", "lat", "lon"),
                     members,
                 )
-        ds.attrs["init_time"] = _iso_z(result_init)
+        ds.attrs["init_time"] = _iso_z(init)
         ds.attrs["backend"] = self.name
         ds.attrs["source_units_verified"] = True
         return validate(ds)

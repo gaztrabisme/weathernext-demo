@@ -206,3 +206,12 @@ fieldset.control label {
   flex: 0 0 auto;
   color: #b8c4d4;
 }
+
+.badge {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: #8a5a00;
+  color: #fff;
+  font-weight: 600;
+  white-space: nowrap;
+}

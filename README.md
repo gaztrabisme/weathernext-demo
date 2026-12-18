@@ -64,14 +64,29 @@ e.g. `2026-12-18T00:00:00Z`).
   `mean`, `p10`, `p25`, `p50`, `p75`, or `p90`; `lead` is hours)
 - `GET /point?model=&run=&lat=&lon=&field=` — point series with `mean`, `p10`,
   `p90`
-- `GET /tracks?model=&run=` — storm-centre tracks as a GeoJSON
-  FeatureCollection
+- `GET /tracks?model=&run=&refine=` — storm-centre tracks as a GeoJSON
+  FeatureCollection. Refinement is opt-in with `refine=true`: at most three
+  refine calls are made per request, each reserved against the budget first,
+  and refined and unrefined tracks are cached separately per backend/run.
 - `GET /download?model=&run=` — the cached grid dataset as NetCDF3
   (`application/x-netcdf`)
 - `GET /` — the web page
 
-Errors: unknown model/field/stat → `400`; unavailable backend → `503` with its
-reason; daily budget exhausted → `429`; BigQuery dry run too large → `413`.
+Errors: unknown model/field/stat → `400`; a run that is neither cached nor the
+latest → `404` naming the cached runs (point-only cache files are not listed as
+runs); unavailable backend → `503` with its reason; daily budget exhausted →
+`429`; BigQuery dry run too large or missing a byte count → `413`; upstream
+Open-Meteo or Google Cloud errors → `502`.
+
+### Budget and pacing behaviour
+
+The daily budget (`WN_DAILY_CALL_BUDGET`, persisted atomically in
+`cache/budget.json`) is thread-safe. A grid reserves its whole estimated cost
+before the first HTTP batch, so a grid never starts if it cannot finish.
+Open-Meteo pacing is shared by every Open-Meteo backend in the process: one
+limiter enforces at most 500 units per rolling minute and 4,500 units per
+rolling hour. Each actual `X-RateLimit-Cost` is recorded after the response.
+The same daily budget applies across backends.
 
 ### curl examples
 

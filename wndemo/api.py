@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import copy
 import logging
+import math
 import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+import numpy as np
+import xarray as xr
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -17,12 +21,41 @@ from . import cache, tracker
 from .budget import BudgetExceeded, DailyBudget, QueryTooLarge
 from .config import Settings
 from .contract import FIELDS, UNITS, allowed_stats, validate
+from .sources.base import UpstreamError
 from .sources.bigquery_wn3 import BigQueryWN3
 from .sources.openmeteo import OpenMeteoEnsemble
 
 LOGGER = logging.getLogger("wndemo")
 STATIC_DIR = Path(__file__).parent / "static"
 REFINE_ESTIMATE_UNITS = 600.0
+MAX_REFINE_CALLS = 3
+
+try:
+    from google.api_core.exceptions import GoogleAPICallError as _GoogleAPICallError
+except Exception:  # noqa: BLE001
+    _GoogleAPICallError = None
+
+
+def _sanitize_json(value):
+    if isinstance(value, dict):
+        return {key: _sanitize_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(item) for item in value]
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    return value
+
+
+class SafeJSONResponse(JSONResponse):
+    """JSON response that converts NaN and infinity to null."""
+
+    def render(self, content) -> bytes:
+        return super().render(_sanitize_json(content))
 
 
 def _ensure_utc(value: datetime) -> datetime:
@@ -55,6 +88,15 @@ def _fields_in_dataset(ds) -> list[str]:
 def _has_field(ds, field: str) -> bool:
     prefix = field + "_"
     return any(str(name).startswith(prefix) for name in ds.data_vars)
+
+
+def _is_empty_dataset(ds) -> bool:
+    return (
+        int(ds.sizes.get("lead_hours", 0)) == 0
+        or int(ds.sizes.get("lat", 0)) == 0
+        or int(ds.sizes.get("lon", 0)) == 0
+        or len(ds.data_vars) == 0
+    )
 
 
 def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
@@ -98,6 +140,17 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
     default_model = order[0] if order else ""
 
     prefetch_errors: dict[str, str] = {}
+    cache_locks: dict[str, threading.RLock] = {}
+    cache_locks_guard = threading.Lock()
+
+    def lock_for(path: Path) -> threading.RLock:
+        key = str(path)
+        with cache_locks_guard:
+            lock = cache_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                cache_locks[key] = lock
+            return lock
 
     def select_source(model: str | None) -> tuple[str, object]:
         name = model if model else default_model
@@ -115,29 +168,91 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
             )
         return name, source
 
-    def resolve_run(source, run: str | None) -> datetime:
-        if run:
-            return _parse_run(run)
-        return _ensure_utc(source.latest_init())
+    def resolve_run(name: str, source, run: str | None) -> datetime:
+        if not run:
+            return _ensure_utc(source.latest_init())
+        init = _parse_run(run)
+        if cache.grid_path(cache_dir, name, init).is_file():
+            return init
+        try:
+            latest = _ensure_utc(source.latest_init())
+        except (BudgetExceeded, QueryTooLarge):
+            raise
+        except Exception:  # noqa: BLE001
+            latest = None
+        if latest is not None and init == latest:
+            return init
+        cached = cache.list_cached_runs(cache_dir, name)
+        cached_text = ", ".join(_iso_z(item) for item in cached) or "none"
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"run {_iso_z(init)} is not cached; cached runs: {cached_text}"
+            ),
+        )
 
     def load_grid(name: str, source, init: datetime, extra_field: str | None = None):
         path = cache.grid_path(cache_dir, name, init)
-        if path.is_file():
-            ds = validate(cache.load_dataset(path))
-            if extra_field is None or _has_field(ds, extra_field):
-                return ds
-            fields = _fields_in_dataset(ds)
-            if extra_field not in fields:
+        with lock_for(path):
+            ds = None
+            if path.is_file():
+                ds = validate(cache.load_dataset(path))
+                if extra_field is None or _has_field(ds, extra_field):
+                    return ds
+            if ds is not None:
+                fetched = validate(
+                    source.fetch_grid(
+                        init, settings.bbox, settings.grid_step, [extra_field]
+                    )
+                )
+                if _is_empty_dataset(fetched):
+                    return ds
+                merged = xr.merge([ds, fetched], combine_attrs="override")
+                merged.attrs = {**dict(ds.attrs), **dict(fetched.attrs)}
+                validate(merged)
+                if not _is_empty_dataset(merged):
+                    cache.save_dataset(merged, path)
+                return merged
+            fields = list(settings.grid_fields)
+            if extra_field and extra_field not in fields:
                 fields.append(extra_field)
-            fetched = validate(source.fetch_grid(init, settings.bbox, settings.grid_step, fields))
+            fetched = validate(
+                source.fetch_grid(init, settings.bbox, settings.grid_step, fields)
+            )
+            if _is_empty_dataset(fetched):
+                return fetched
             cache.save_dataset(fetched, path)
             return fetched
-        fields = list(settings.grid_fields)
-        if extra_field and extra_field not in fields:
-            fields.append(extra_field)
-        fetched = validate(source.fetch_grid(init, settings.bbox, settings.grid_step, fields))
-        cache.save_dataset(fetched, path)
-        return fetched
+
+    def load_point(
+        name: str,
+        source,
+        init: datetime,
+        lat: float,
+        lon: float,
+        field: str,
+    ):
+        path = cache.point_path(cache_dir, name, init, lat, lon)
+        with lock_for(path):
+            ds = None
+            if path.is_file():
+                ds = validate(cache.load_dataset(path))
+                if _has_field(ds, field):
+                    return ds
+            if ds is not None:
+                fetched = validate(source.fetch_point(init, lat, lon, [field]))
+                if _is_empty_dataset(fetched):
+                    return ds
+                merged = xr.merge([ds, fetched], combine_attrs="override")
+                merged.attrs = {**dict(ds.attrs), **dict(fetched.attrs)}
+                validate(merged)
+                if not _is_empty_dataset(merged):
+                    cache.save_dataset(merged, path)
+                return merged
+            fetched = validate(source.fetch_point(init, lat, lon, [field]))
+            if not _is_empty_dataset(fetched):
+                cache.save_dataset(fetched, path)
+            return fetched
 
     def budget_allows(source, units: float) -> bool:
         source_budget = getattr(source, "budget", None)
@@ -148,6 +263,22 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
         except BudgetExceeded:
             return False
         return True
+
+    def load_unrefined_tracks(name: str, init: datetime, ds) -> dict:
+        path = cache.tracks_path(cache_dir, name, init, refined=False)
+        with lock_for(path):
+            if path.is_file():
+                try:
+                    return cache.load_json(path)
+                except (OSError, ValueError):
+                    LOGGER.warning("could not read cached tracks %s", path)
+            if "pressure_msl_mean" not in ds.data_vars:
+                collection = {"type": "FeatureCollection", "features": []}
+            else:
+                collection = _sanitize_json(tracker.tracks_for(ds))
+            if collection.get("features"):
+                cache.save_json(collection, path)
+            return collection
 
     def prefetch_default() -> None:
         if not default_model or default_model not in sources:
@@ -169,7 +300,11 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
         thread.start()
         yield
 
-    app = FastAPI(title="WeatherNext internal demo", lifespan=lifespan)
+    app = FastAPI(
+        title="WeatherNext internal demo",
+        lifespan=lifespan,
+        default_response_class=SafeJSONResponse,
+    )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.exception_handler(BudgetExceeded)
@@ -177,13 +312,50 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
         message = str(exc) or "limit exceeded"
         if not message.startswith("daily Open-Meteo free budget reached"):
             message = f"daily Open-Meteo free budget reached: {message}"
-        return JSONResponse(status_code=429, content={"detail": message})
+        return SafeJSONResponse(status_code=429, content={"detail": message})
 
     @app.exception_handler(QueryTooLarge)
     async def query_too_large_handler(_request, exc: QueryTooLarge):
-        return JSONResponse(
+        return SafeJSONResponse(
             status_code=413,
             content={"detail": str(exc) or "BigQuery query would be too large"},
+        )
+
+    def _upstream_response(detail: str) -> SafeJSONResponse:
+        return SafeJSONResponse(status_code=502, content={"detail": detail[:240]})
+
+    @app.exception_handler(httpx.HTTPStatusError)
+    async def httpx_status_handler(_request, exc: httpx.HTTPStatusError):
+        code = exc.response.status_code if exc.response is not None else "error"
+        return _upstream_response(f"upstream HTTP {code}")
+
+    @app.exception_handler(httpx.HTTPError)
+    async def httpx_error_handler(_request, exc: httpx.HTTPError):
+        return _upstream_response(f"upstream request failed: {type(exc).__name__}")
+
+    @app.exception_handler(UpstreamError)
+    async def upstream_error_handler(_request, exc: UpstreamError):
+        return _upstream_response(str(exc))
+
+    if _GoogleAPICallError is not None:
+
+        @app.exception_handler(_GoogleAPICallError)
+        async def google_error_handler(_request, exc):
+            return _upstream_response(f"Google Cloud error: {type(exc).__name__}")
+
+    @app.exception_handler(Exception)
+    async def generic_error_handler(_request, exc):
+        module = type(exc).__module__ or ""
+        name = type(exc).__name__
+        if module.startswith("google.") or name in {
+            "GoogleAPICallError",
+            "DefaultCredentialsError",
+            "RefreshError",
+        }:
+            return _upstream_response(f"Google Cloud error: {name}")
+        LOGGER.exception("unhandled error", exc_info=exc)
+        return SafeJSONResponse(
+            status_code=500, content={"detail": "internal server error"}
         )
 
     @app.get("/health")
@@ -199,8 +371,13 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
             reason = str(status.get("reason", ""))
             latest_run = None
             if available:
+                cached_latest = getattr(source, "latest_init_cached", None)
                 try:
-                    latest_run = _iso_z(source.latest_init())
+                    if callable(cached_latest):
+                        value = cached_latest()
+                        latest_run = _iso_z(value) if value is not None else None
+                    else:
+                        latest_run = _iso_z(source.latest_init())
                 except Exception:  # noqa: BLE001
                     latest_run = None
             if name in prefetch_errors:
@@ -244,7 +421,7 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"unknown field: {field}")
         if stat not in allowed_stats(field):
             raise HTTPException(status_code=400, detail=f"unknown stat: {stat}")
-        init = resolve_run(source, run)
+        init = resolve_run(name, source, run)
         ds = load_grid(name, source, init, extra_field=field)
         var = f"{field}_{stat}"
         if var not in ds.data_vars:
@@ -259,7 +436,9 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
             "field": field,
             "stat": stat,
             "lead_hours": int(lead),
+            "leads": available_leads,
             "units": UNITS[field],
+            "source_units_verified": bool(ds.attrs.get("source_units_verified", False)),
             "lat": [float(v) for v in ds["lat"].values],
             "lon": [float(v) for v in ds["lon"].values],
             "values": values,
@@ -276,22 +455,27 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
         name, source = select_source(model)
         if field not in UNITS:
             raise HTTPException(status_code=400, detail=f"unknown field: {field}")
-        init = resolve_run(source, run)
-        path = cache.point_path(cache_dir, name, init, lat, lon)
-        if path.is_file():
-            ds = validate(cache.load_dataset(path))
-            if not _has_field(ds, field):
-                ds = validate(source.fetch_point(init, lat, lon, [field]))
-                cache.save_dataset(ds, path)
-        else:
-            ds = validate(source.fetch_point(init, lat, lon, [field]))
-            cache.save_dataset(ds, path)
+        if not math.isfinite(lat) or not math.isfinite(lon):
+            raise HTTPException(status_code=400, detail="lat and lon must be finite numbers")
+        lon_min, lat_min, lon_max, lat_max = (float(x) for x in settings.bbox)
+        if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"lat/lon outside configured bbox "
+                    f"(lon {lon_min}..{lon_max}, lat {lat_min}..{lat_max})"
+                ),
+            )
+        init = resolve_run(name, source, run)
+        ds = load_point(name, source, init, lat, lon, field)
         leads = [int(v) for v in ds["lead_hours"].values]
 
         def series(stat: str) -> list[float]:
             var = f"{field}_{stat}"
             if var not in ds.data_vars:
                 var = f"{field}_mean"
+            if var not in ds.data_vars:
+                return [None for _ in leads]
             values = ds[var].isel(lat=0, lon=0).values
             return [float(v) for v in values]
 
@@ -300,6 +484,7 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
             "run": _iso_z(init),
             "field": field,
             "units": UNITS[field],
+            "source_units_verified": bool(ds.attrs.get("source_units_verified", False)),
             "lead_hours": leads,
             "mean": series("mean"),
             "p10": series("p10"),
@@ -307,47 +492,70 @@ def create_app(settings: Settings, sources: dict | None = None) -> FastAPI:
         }
 
     @app.get("/tracks")
-    def tracks(model: str | None = None, run: str | None = None) -> dict:
+    def tracks(
+        model: str | None = None,
+        run: str | None = None,
+        refine: bool = False,
+    ) -> dict:
         name, source = select_source(model)
-        init = resolve_run(source, run)
-        ds = load_grid(name, source, init)
-        collection = tracker.tracks_for(ds)
-        for feature in collection["features"]:
-            if feature["properties"].get("kind") != "mean":
-                continue
-            refined_points = []
-            for point_data in feature["properties"]["points"]:
-                centre = tracker.Centre(
-                    lat=float(point_data["lat"]),
-                    lon=float(point_data["lon"]),
-                    p_min=float(point_data["p_min"]),
-                    depth=0.0,
-                    lead_hours=int(point_data["lead_hours"]),
-                )
-                refined = centre
+        init = resolve_run(name, source, run)
+        path = cache.tracks_path(cache_dir, name, init, refined=bool(refine))
+        with lock_for(path):
+            if path.is_file():
                 try:
-                    if budget_allows(source, REFINE_ESTIMATE_UNITS):
-                        refined = tracker.refine(source, init, centre)
-                except Exception as exc:  # noqa: BLE001
-                    LOGGER.info("refinement skipped: %s", exc)
-                refined_points.append(
-                    {
-                        "lead_hours": int(point_data["lead_hours"]),
-                        "lat": float(refined.lat),
-                        "lon": float(refined.lon),
-                        "p_min": float(refined.p_min),
-                    }
-                )
-            feature["properties"]["points"] = refined_points
-            feature["geometry"]["coordinates"] = [
-                [p["lon"], p["lat"]] for p in refined_points
-            ]
-        return collection
+                    return cache.load_json(path)
+                except (OSError, ValueError):
+                    LOGGER.warning("could not read cached tracks %s", path)
+            ds = load_grid(name, source, init)
+            base = load_unrefined_tracks(name, init, ds)
+            if not refine:
+                return base
+            collection = copy.deepcopy(base)
+            calls = 0
+            budget_exhausted = False
+            for feature in collection.get("features", []):
+                if feature.get("properties", {}).get("kind") != "mean":
+                    continue
+                points = feature.get("properties", {}).get("points", [])
+                refined_points = []
+                for point_data in points:
+                    refined = tracker.Centre(
+                        lat=float(point_data["lat"]),
+                        lon=float(point_data["lon"]),
+                        p_min=float(point_data["p_min"]),
+                        depth=0.0,
+                        lead_hours=int(point_data["lead_hours"]),
+                    )
+                    if calls < MAX_REFINE_CALLS and not budget_exhausted:
+                        if budget_allows(source, REFINE_ESTIMATE_UNITS):
+                            calls += 1
+                            try:
+                                refined = tracker.refine(source, init, refined)
+                            except Exception as exc:  # noqa: BLE001
+                                LOGGER.info("refinement skipped: %s", exc)
+                        else:
+                            budget_exhausted = True
+                    refined_points.append(
+                        {
+                            "lead_hours": int(point_data["lead_hours"]),
+                            "lat": float(refined.lat),
+                            "lon": float(refined.lon),
+                            "p_min": float(refined.p_min),
+                        }
+                    )
+                feature["properties"]["points"] = refined_points
+                feature["geometry"]["coordinates"] = [
+                    [p["lon"], p["lat"]] for p in refined_points
+                ]
+            collection = _sanitize_json(collection)
+            if collection.get("features"):
+                cache.save_json(collection, path)
+            return collection
 
     @app.get("/download")
     def download(model: str | None = None, run: str | None = None) -> Response:
         name, source = select_source(model)
-        init = resolve_run(source, run)
+        init = resolve_run(name, source, run)
         load_grid(name, source, init)
         path = cache.grid_path(cache_dir, name, init)
         filename = f"{name}_{cache.init_token(init)}_grid.nc"
