@@ -8,6 +8,25 @@ data over HTTP and NetCDF.
 > **Not an official forecast.** Official warnings: [NCHMF](https://nchmf.gov.vn).
 > / Không phải dự báo chính thức.
 
+## Screenshots
+
+WeatherNext 2 ensemble, run 19 Dec 2026 12Z. Mean sea-level pressure at the
+start of the run:
+
+![Mean sea-level pressure, WN2 ensemble mean, lead 0 h](docs/images/pressure-mean.jpg)
+
+10 m wind speed at +72 h, with arrows showing the mean wind direction:
+
+![10 m wind speed and direction at +72 h](docs/images/wind-72h.jpg)
+
+Click a point on the map for its 15-day forecast: the ensemble mean line with
+the p10–p90 band.
+
+![Point forecast chart with p10–p90 band](docs/images/point-forecast.jpg)
+
+Map tiles © OpenStreetMap contributors. Forecast data: Google DeepMind
+WeatherNext (CC BY 4.0) via Open-Meteo (CC BY 4.0).
+
 ## Quick start
 
 Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
@@ -190,6 +209,14 @@ docker run --rm -p 8080:8080 -v "$PWD/cache:/app/cache" wndemo
 Inside the container the server is bound to `0.0.0.0`. `compose.yaml` maps port
 8080, mounts `./cache`, and loads `.env` when present (`env_file` is optional).
 The container dependencies are installed with `uv sync --frozen --no-dev`.
+
+## Tests
+
+```bash
+uv run pytest -q                  # acceptance suite, offline (recorded fixtures)
+uv run pytest -q tests_regress    # regression tests for review findings
+uv run pytest -m live -q          # one real Open-Meteo call
+```
 
 ## Architecture notes
 

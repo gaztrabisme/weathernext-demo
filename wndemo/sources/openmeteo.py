@@ -419,6 +419,9 @@ class OpenMeteoEnsemble:
                     "longitude": ",".join(chunk_lons),
                     "hourly": ",".join(api_vars),
                     "forecast_days": "15",
+                    # The series starts at 00:00 GMT today; a 12Z/18Z run began
+                    # yesterday, so include one past day to keep lead 0.
+                    "past_days": "1",
                     "timezone": "GMT",
                 }
             )

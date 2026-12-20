@@ -279,6 +279,9 @@
   }
 
   function loadWindArrows(grid) {
+    const forField = state.field;
+    const forLead = state.lead;
+    const forModel = state.model;
     const needs = [];
     if (state.field !== "wind_direction_10m") {
       needs.push(fetchField(state.model, "wind_direction_10m", "mean", state.lead));
@@ -291,6 +294,9 @@
       needs.push(Promise.resolve(grid));
     }
     return Promise.all(needs).then(function (result) {
+      // A reply for an older selection must not draw over the current field.
+      if (state.field !== forField || state.lead !== forLead || state.model !== forModel) { return; }
+      if (state.arrowLayer) { map.removeLayer(state.arrowLayer); state.arrowLayer = null; }
       const dirGrid = result[0];
       const spdGrid = result[1];
       const layer = L.layerGroup();
